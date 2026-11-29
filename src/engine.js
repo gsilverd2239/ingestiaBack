@@ -121,6 +121,7 @@ class IngestionEngine {
       let ingestRes;
       const isObjectType2 = objectTypeStr === '2' || objectTypeStr.toUpperCase() === 'OCRD' || objectTypeStr.toUpperCase() === 'BUSINESSPARTNERS';
       const isObjectType4 = objectTypeStr === '4' || objectTypeStr.toUpperCase() === 'OITM' || objectTypeStr.toUpperCase() === 'ITEMS';
+      const isObjectType13 = objectTypeStr === '13' || objectTypeStr.toUpperCase() === 'OINV' || objectTypeStr.toUpperCase() === 'INVOICE';
 
       if (isObjectType2) {
         // ENDURO: Para ObjectType 2 (OCRD), sincronizar directamente tbl_ocrd y tbl_crd1 en código sin consultar TEMPLATEEMPRESA de PostgreSQL
@@ -138,16 +139,60 @@ class IngestionEngine {
         );
         logger.info(`[ObjectType 4 - ENDURO] Procesando OITM e ITM1 directamente en código para EntryKey=${entryKeyClean} (Action=${Action})...`);
         ingestRes = await ingestionClient.sendItemWithPrices(rawData, Action, empTemplate?.BodyTemplate);
+      } else if (isObjectType13) {
+        // Objeto SAP 13: Factura de Clientes (OINV) -> Notificar en Comercia que el pedido tiene facturaSap: true
+        // rawData proviene de la consulta SL tbl_OV_FromFactura: { value: [ { docentry: 3913013, facturaSap: 'true' } ] }
+        const values = rawData?.value || (Array.isArray(rawData) ? rawData : []);
+        if (Array.isArray(values) && values.length === 0) {
+          logger.info(`[ObjectType 13] Factura ${entryKeyClean} (EventID=${EventID}) no proviene de un pedido migrado por Comercia (sin docentry). Omitiendo sincronización.`);
+          await hanaClient.markEventProcessed(EventID);
+          this.stats.totalSuccess++;
+          const record = {
+            eventId: EventID,
+            objectType: objectTypeStr,
+            entryKey: entryKeyClean,
+            action: Action,
+            method: 'SKIPPED',
+            status: 'SUCCESS',
+            statusCode: 200,
+            wasFallback: false,
+            durationMs: Date.now() - startTime,
+            timestamp: new Date().toISOString()
+          };
+          this.addProcessedRecord(record);
+          return;
+        }
+
+        const orderDocEntry = values[0]?.docentry || values[0]?.DocEntry || entryKeyClean;
+        const rootConfig = getConfig();
+        const empresaTemplates = rootConfig.templates?.empresa || rootConfig.ingestion?.templates || [];
+        const empTemplate = empresaTemplates.find(t => 
+          String(t.ObjectType || '').trim().toUpperCase() === '13' && 
+          ['PATCH', 'PUT', 'POST'].includes(String(t.MetodoHttpt || '').toUpperCase())
+        ) || empresaTemplates.find(t => String(t.ObjectType || '').trim().toUpperCase() === '13');
+
+        const targetMethod = empTemplate?.MetodoHttpt ? empTemplate.MetodoHttpt.toUpperCase() : 'PATCH';
+        logger.info(`[ObjectType 13] Notificando factura SAP ${entryKeyClean} para Pedido DocEntry=${orderDocEntry} (Action=${Action}, Método=${targetMethod})...`);
+        const transformedPayload = transformByObjectType('13', rawData, empTemplate?.BodyTemplate || { facturaSap: true });
+        ingestRes = await ingestionClient.sendPayload(transformedPayload, Action, '13', orderDocEntry, rawData);
       } else {
         // Find template for BodyTemplate shape matching if needed
         const rootConfig = getConfig();
         const isAdd = String(Action).toUpperCase() === 'A';
         const method = isAdd ? 'POST' : 'PUT';
         const empresaTemplates = rootConfig.templates?.empresa || rootConfig.ingestion?.templates || [];
-        const empTemplate = empresaTemplates.find(t => 
+        let empTemplate = empresaTemplates.find(t => 
           String(t.ObjectType || '').trim().toUpperCase() === String(objectTypeStr).trim().toUpperCase() && 
           String(t.MetodoHttpt || '').toUpperCase() === method
         );
+        if (!empTemplate) {
+          empTemplate = empresaTemplates.find(t => 
+            String(t.ObjectType || '').trim().toUpperCase() === String(objectTypeStr).trim().toUpperCase() && 
+            String(t.MetodoHttpt || '').toUpperCase() === 'PATCH'
+          ) || empresaTemplates.find(t => 
+            String(t.ObjectType || '').trim().toUpperCase() === String(objectTypeStr).trim().toUpperCase()
+          );
+        }
 
         // 2. Transform into required Ingestion API payload
         const transformedPayload = transformByObjectType(objectTypeStr, rawData, empTemplate?.BodyTemplate);

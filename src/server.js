@@ -368,16 +368,31 @@ function createServer() {
         const isAdd = String(action).toUpperCase() === 'A';
         const method = isAdd ? 'POST' : 'PUT';
         const empresaTemplates = rootConfig.templates?.empresa || rootConfig.ingestion?.templates || [];
-        const empTemplate = empresaTemplates.find(t => 
+        let empTemplate = empresaTemplates.find(t => 
           String(t.ObjectType || '').trim().toUpperCase() === String(objectType).trim().toUpperCase() && 
           String(t.MetodoHttpt || '').toUpperCase() === method
         );
+        if (!empTemplate) {
+          empTemplate = empresaTemplates.find(t => 
+            String(t.ObjectType || '').trim().toUpperCase() === String(objectType).trim().toUpperCase() && 
+            String(t.MetodoHttpt || '').toUpperCase() === 'PATCH'
+          ) || empresaTemplates.find(t => 
+            String(t.ObjectType || '').trim().toUpperCase() === String(objectType).trim().toUpperCase()
+          );
+        }
 
         transformedPayload = transformByObjectType(objectType, sapRaw, empTemplate?.BodyTemplate);
 
         // 3. Send to Ingestion (if requested)
         if (sendToIngest) {
-          ingestionResult = await ingestionClient.sendPayload(transformedPayload, action, objectType, cardCode, sapRaw);
+          let testKey = cardCode;
+          if (String(objectType).trim() === '13') {
+            const values = sapRaw?.value || (Array.isArray(sapRaw) ? sapRaw : []);
+            if (values.length > 0 && (values[0]?.docentry || values[0]?.DocEntry)) {
+              testKey = values[0].docentry || values[0].DocEntry;
+            }
+          }
+          ingestionResult = await ingestionClient.sendPayload(transformedPayload, action, objectType, testKey, sapRaw);
         }
       }
 

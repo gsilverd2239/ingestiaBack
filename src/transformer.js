@@ -428,6 +428,14 @@ function transformByObjectType(objectType, rawData, bodyTemplate = null) {
     case 'TBL_JCANALES':
     case 'CANALES':
       return transformJCanal(rawData);
+    case '13':
+    case 'OINV':
+    case 'INVOICE':
+    case 'INVOICES':
+      if (bodyTemplate && typeof bodyTemplate === 'object') {
+        return transformByTemplate(rawData, bodyTemplate);
+      }
+      return { facturaSap: true };
     default:
       if (bodyTemplate && typeof bodyTemplate === 'object') {
         return transformByTemplate(rawData, bodyTemplate);

@@ -18,10 +18,20 @@ class IngestionClient {
 
     // Search template configured in PostgreSQL for this ObjectType and Method
     const empresaTemplates = rootConfig.templates?.empresa || config.templates || [];
-    const template = empresaTemplates.find(t => 
+    let template = empresaTemplates.find(t => 
       String(t.ObjectType || '').trim() === String(objectType).trim() && 
       String(t.MetodoHttpt || '').toUpperCase() === method
     );
+
+    // If not found by POST/PUT, search for PATCH or any template for this ObjectType
+    if (!template) {
+      template = empresaTemplates.find(t => 
+        String(t.ObjectType || '').trim() === String(objectType).trim() && 
+        String(t.MetodoHttpt || '').toUpperCase() === 'PATCH'
+      ) || empresaTemplates.find(t => 
+        String(t.ObjectType || '').trim() === String(objectType).trim()
+      );
+    }
 
     let path = '';
     if (template && template.EndPoint) {
@@ -461,6 +471,26 @@ class IngestionClient {
     const config = this.getConfig();
     let isAdd = String(action).toUpperCase() === 'A';
     let method = isAdd ? 'POST' : 'PUT';
+
+    // Determinar si el template configurado para este ObjectType define un método HTTP específico (ej: PATCH, PUT, POST)
+    const rootConfig = getConfig();
+    const empresaTemplates = rootConfig.templates?.empresa || config.templates || [];
+    let matchedTemplate = empresaTemplates.find(t => 
+      String(t.ObjectType || '').trim() === String(objectType).trim() && 
+      String(t.MetodoHttpt || '').toUpperCase() === method
+    );
+    if (!matchedTemplate) {
+      matchedTemplate = empresaTemplates.find(t => 
+        String(t.ObjectType || '').trim() === String(objectType).trim() && 
+        String(t.MetodoHttpt || '').toUpperCase() === 'PATCH'
+      ) || empresaTemplates.find(t => 
+        String(t.ObjectType || '').trim() === String(objectType).trim()
+      );
+    }
+    if (matchedTemplate && matchedTemplate.MetodoHttpt) {
+      method = String(matchedTemplate.MetodoHttpt).toUpperCase();
+    }
+
     let url = this.getEndpointUrl(action, recordKey, objectType);
 
     // Smart technical ID resolution:
@@ -541,8 +571,8 @@ class IngestionClient {
       const statusCode = err.response ? err.response.status : null;
       const responseData = err.response ? err.response.data : null;
 
-      // Smart Fallback 1: Si es ADD ('A') pero ya existe (HTTP 409 Conflict), intentar actualización (PUT)
-      if (isAdd && statusCode === 409) {
+      // Smart Fallback 1: Si es ADD ('A' / POST) pero ya existe (HTTP 409 Conflict), intentar actualización (PUT)
+      if (isAdd && method === 'POST' && statusCode === 409) {
         logger.warn(`Registro ${recordKey} ya existe en Ingestión (HTTP 409). Aplicando actualización alternativa (PUT)...`);
         const fallbackUrl = this.getEndpointUrl('U', recordKey, objectType);
         try {
@@ -570,8 +600,8 @@ class IngestionClient {
         }
       }
 
-      // Smart Fallback 2: Si es UPDATE ('U') pero no existe (HTTP 404 Not Found), intentar creación (POST)
-      if (!isAdd && statusCode === 404) {
+      // Smart Fallback 2: Si es UPDATE ('U' / PUT) pero no existe (HTTP 404 Not Found), intentar creación (POST)
+      if (!isAdd && method === 'PUT' && statusCode === 404) {
         logger.warn(`Registro ${recordKey} no encontrado para actualizar (HTTP 404). Creándolo mediante inserción alternativa (POST)...`);
         const fallbackUrl = this.getEndpointUrl('A', recordKey, objectType);
         try {
