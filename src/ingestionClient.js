@@ -59,12 +59,18 @@ class IngestionClient {
       }
     }
 
+    let effectiveBaseUrl = baseUrl;
+    // Si la ruta pertenece a /integraciones/ o no requiere el prefijo /admin, remover /admin de effectiveBaseUrl
+    if ((path.startsWith('/integraciones/') || path.startsWith('/pedidos/')) && effectiveBaseUrl.endsWith('/admin')) {
+      effectiveBaseUrl = effectiveBaseUrl.substring(0, effectiveBaseUrl.length - '/admin'.length);
+    }
+
     // Defensive check: If baseUrl already ends with /socios-negocio/empresas and path starts with /socios-negocio/empresas, avoid duplicating
-    if (baseUrl.endsWith('/socios-negocio/empresas') && path.startsWith('/socios-negocio/empresas/')) {
+    if (effectiveBaseUrl.endsWith('/socios-negocio/empresas') && path.startsWith('/socios-negocio/empresas/')) {
       path = path.substring('/socios-negocio/empresas'.length);
     }
 
-    return `${baseUrl}${path.startsWith('/') ? '' : '/'}${path}`;
+    return `${effectiveBaseUrl}${path.startsWith('/') ? '' : '/'}${path}`;
   }
 
   async sendBusinessPartner(payload, action = 'U', objectType = '2', entryKey = '') {
