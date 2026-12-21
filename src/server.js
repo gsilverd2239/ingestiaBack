@@ -17,15 +17,41 @@ function createServer() {
   app.use(cors({ origin: '*' }));
   app.use(express.json());
 
+  // Helper to resolve company config by idEmpresa (optional)
+  const resolveCompanyConfig = (idEmpresa) => {
+    const cfg = getConfig();
+    const companies = cfg.companies || [];
+    if (idEmpresa !== undefined && idEmpresa !== null && String(idEmpresa).trim() !== '') {
+      const found = companies.find(c => Number(c.idEmpresa) === Number(idEmpresa));
+      if (found) return found;
+    }
+    return companies[0] || null;
+  };
+
   // 1. System & Engine Status
   app.get('/api/status', async (req, res) => {
     try {
       const engineStatus = engine.getStatus();
+      const cfg = getConfig();
+      const companies = cfg.companies || [];
       let hanaStats = { total: 0, pending: 0, processed: 0 };
-      try {
-        hanaStats = await hanaClient.getStats();
-      } catch (err) {
-        // HANA might be temporarily unreachable
+      if (companies.length > 0) {
+        for (const comp of companies) {
+          try {
+            const st = await hanaClient.getStats(comp.hana);
+            hanaStats.total += st.total || 0;
+            hanaStats.pending += st.pending || 0;
+            hanaStats.processed += st.processed || 0;
+          } catch (err) {
+            // HANA table for this company might be temporarily unreachable
+          }
+        }
+      } else {
+        try {
+          hanaStats = await hanaClient.getStats();
+        } catch (err) {
+          // HANA might be temporarily unreachable
+        }
       }
 
       res.json({
@@ -34,7 +60,7 @@ function createServer() {
         nodeVersion: process.version,
         engine: engineStatus,
         hanaStats,
-        config: getConfig(),
+        config: cfg,
         timestamp: new Date().toISOString()
       });
     } catch (err) {
@@ -295,8 +321,8 @@ function createServer() {
 
   app.delete('/api/db/template-sl', async (req, res) => {
     try {
-      const { codeInstances, metodoHttpt, objectType } = req.query;
-      const deleted = await configRepo.deleteTemplateSLSAP(codeInstances, metodoHttpt, objectType);
+      const { codeInstances, metodoHttpt, objectType, idEmpresa } = req.query;
+      const deleted = await configRepo.deleteTemplateSLSAP(codeInstances, metodoHttpt, objectType, idEmpresa);
       await reloadConfig();
       res.json({ success: true, data: deleted });
     } catch (err) {
@@ -327,47 +353,48 @@ function createServer() {
 
   // 5. Simulation Playground (CardCode test without modifying HANA)
   app.post('/api/test/simulate-sync', async (req, res) => {
-    const { cardCode, action = 'U', objectType = '2', sendToIngest = true } = req.body;
+    const { cardCode, action = 'U', objectType = '2', sendToIngest = true, idEmpresa } = req.body;
     if (!cardCode) {
       return res.status(400).json({ success: false, error: 'El campo cardCode es requerido.' });
     }
 
+    const companyConfig = resolveCompanyConfig(idEmpresa);
+    const empresaId = companyConfig?.idEmpresa ?? getConfig().ingestion?.empresaId ?? 2;
+    const isComercia = Number(empresaId) === 2 || String(companyConfig?.ingestion?.baseUrl || '').toLowerCase().includes('comercia.pro');
+
     try {
-      logger.info(`Iniciando simulación de sincronización para CardCode: "${cardCode}" con Action: "${action}" y ObjectType: "${objectType}"...`);
+      logger.info(`Iniciando simulación de sincronización (Empresa ${empresaId}) para EntryKey: "${cardCode}" con Action: "${action}" y ObjectType: "${objectType}"...`);
       // 1. Fetch from SAP using template
       const startTime = Date.now();
-      const sapRaw = await serviceLayerClient.getObjectByTemplate(objectType, cardCode);
+      const sapRaw = await serviceLayerClient.getObjectByTemplate(objectType, cardCode, companyConfig);
       const sapDurationMs = Date.now() - startTime;
 
-      const isItem = String(objectType) === '4' || String(objectType).toUpperCase() === 'OITM' || String(objectType).toUpperCase() === 'ITEMS';
-      const isBP = String(objectType) === '2' || String(objectType).toUpperCase() === 'OCRD' || String(objectType).toUpperCase() === 'BUSINESSPARTNERS';
+      const isItem = isComercia && (String(objectType) === '4' || String(objectType).toUpperCase() === 'OITM' || String(objectType).toUpperCase() === 'ITEMS');
+      const isBP = isComercia && (String(objectType) === '2' || String(objectType).toUpperCase() === 'OCRD' || String(objectType).toUpperCase() === 'BUSINESSPARTNERS');
+      const empresaTemplates = companyConfig?.templates?.empresa || getConfig().templates?.empresa || [];
       let transformedPayload = null;
       let ingestionResult = null;
 
       if (isBP) {
         transformedPayload = transformByObjectType('2', sapRaw);
         if (sendToIngest) {
-          ingestionResult = await ingestionClient.sendBusinessPartnerWithAddresses(sapRaw, action);
+          ingestionResult = await ingestionClient.sendBusinessPartnerWithAddresses(sapRaw, action, companyConfig);
         }
       } else if (isItem) {
-        const rootConfig = getConfig();
         const isAdd = String(action).toUpperCase() === 'A';
         const method = isAdd ? 'POST' : 'PUT';
-        const empresaTemplates = rootConfig.templates?.empresa || rootConfig.ingestion?.templates || [];
         const empTemplate = empresaTemplates.find(t => 
           String(t.ObjectType || '').trim().toUpperCase() === '4' && 
           String(t.MetodoHttpt || '').toUpperCase() === method
         );
         transformedPayload = transformByObjectType('4', sapRaw, empTemplate?.BodyTemplate);
         if (sendToIngest) {
-          ingestionResult = await ingestionClient.sendItemWithPrices(sapRaw, action);
+          ingestionResult = await ingestionClient.sendItemWithPrices(sapRaw, action, empTemplate?.BodyTemplate, companyConfig);
         }
       } else {
         // 2. Transform using dynamic mapper
-        const rootConfig = getConfig();
         const isAdd = String(action).toUpperCase() === 'A';
         const method = isAdd ? 'POST' : 'PUT';
-        const empresaTemplates = rootConfig.templates?.empresa || rootConfig.ingestion?.templates || [];
         let empTemplate = empresaTemplates.find(t => 
           String(t.ObjectType || '').trim().toUpperCase() === String(objectType).trim().toUpperCase() && 
           String(t.MetodoHttpt || '').toUpperCase() === method
@@ -392,7 +419,7 @@ function createServer() {
               testKey = values[0].docentry || values[0].DocEntry;
             }
           }
-          ingestionResult = await ingestionClient.sendPayload(transformedPayload, action, objectType, testKey, sapRaw);
+          ingestionResult = await ingestionClient.sendPayload(transformedPayload, action, objectType, testKey, sapRaw, companyConfig);
         }
       }
 
@@ -402,6 +429,7 @@ function createServer() {
       const isAgent = String(objectType) === '177' || String(objectType).toUpperCase() === 'OAGP';
       res.json({
         success: true,
+        idEmpresa: empresaId,
         cardCode,
         action,
         objectType,
@@ -437,7 +465,7 @@ function createServer() {
           AgentCode: (sapRaw?.value?.[0] || sapRaw)?.AgentCode,
           AgentName: (sapRaw?.value?.[0] || sapRaw)?.AgentName,
           Memo: (sapRaw?.value?.[0] || sapRaw)?.Memo
-        } : {
+        } : isBP ? {
           CardCode: sapRaw.CardCode,
           CardName: sapRaw.CardName,
           CardType: sapRaw.CardType,
@@ -458,7 +486,7 @@ function createServer() {
           Valid: sapRaw.Valid,
           Frozen: sapRaw.Frozen,
           BPAddressesCount: Array.isArray(sapRaw.BPAddresses) ? sapRaw.BPAddresses.length : 0
-        },
+        } : sapRaw,
         transformedPayload,
         ingestionResult
       });
@@ -472,8 +500,36 @@ function createServer() {
   app.get('/api/events', async (req, res) => {
     const limit = parseInt(req.query.limit, 10) || 200;
     const filter = req.query.filter || 'all'; // all | pending | processed
+    const idEmpresa = req.query.idEmpresa;
 
     try {
+      const cfg = getConfig();
+      const companies = cfg.companies || [];
+      if (idEmpresa !== undefined && idEmpresa !== null && String(idEmpresa).trim() !== '') {
+        const comp = resolveCompanyConfig(idEmpresa);
+        const events = (await hanaClient.getRecentEvents(limit, filter, comp?.hana)).map(e => ({
+          ...e,
+          IdEmpresa: comp?.idEmpresa,
+          CompanyDB: comp?.companyDb
+        }));
+        return res.json({ success: true, count: events.length, events });
+      }
+
+      if (companies.length > 0) {
+        const allEvents = [];
+        for (const comp of companies) {
+          try {
+            const evs = await hanaClient.getRecentEvents(limit, filter, comp.hana);
+            evs.forEach(e => allEvents.push({ ...e, IdEmpresa: comp.idEmpresa, CompanyDB: comp.companyDb }));
+          } catch (compErr) {
+            logger.warn(`[Empresa ${comp.idEmpresa} | ${comp.companyDb}] No se pudieron leer eventos HANA: ${compErr.message}`);
+          }
+        }
+        allEvents.sort((a, b) => new Date(b.CreatedAt || 0) - new Date(a.CreatedAt || 0));
+        const sliced = allEvents.slice(0, limit);
+        return res.json({ success: true, count: sliced.length, events: sliced });
+      }
+
       const events = await hanaClient.getRecentEvents(limit, filter);
       res.json({ success: true, count: events.length, events });
     } catch (err) {
@@ -483,9 +539,11 @@ function createServer() {
 
   app.post('/api/events/:id/reprocess', async (req, res) => {
     const eventId = req.params.id;
+    const idEmpresa = req.body?.idEmpresa ?? req.query?.idEmpresa;
+    const comp = resolveCompanyConfig(idEmpresa);
     try {
-      await hanaClient.resetEvent(eventId);
-      logger.info(`Evento ${eventId} marcado para reprocesamiento.`);
+      await hanaClient.resetEvent(eventId, comp?.hana);
+      logger.info(`Evento ${eventId} (Empresa ${comp?.idEmpresa ?? 'default'}) marcado para reprocesamiento.`);
       // Trigger cycle
       engine.pollCycle();
       res.json({ success: true, message: `Evento ${eventId} preparado y puesto en cola.` });
@@ -495,11 +553,12 @@ function createServer() {
   });
 
   app.post('/api/events/create-test', async (req, res) => {
-    const { objectType = '2', entryKey = 'CC0102868', action = 'U' } = req.body;
+    const { objectType = '2', entryKey = 'CC0102868', action = 'U', idEmpresa } = req.body;
+    const comp = resolveCompanyConfig(idEmpresa);
     try {
-      await hanaClient.insertTestEvent(objectType, entryKey, action);
-      logger.info(`Evento de prueba creado: ObjectType=${objectType}, EntryKey=${entryKey}, Action=${action}`);
-      res.json({ success: true, message: 'Evento de prueba insertado en TBL_COMERCIA_EVENTS.' });
+      await hanaClient.insertTestEvent(objectType, entryKey, action, comp?.hana);
+      logger.info(`Evento de prueba creado (Empresa ${comp?.idEmpresa ?? 'default'}): ObjectType=${objectType}, EntryKey=${entryKey}, Action=${action}`);
+      res.json({ success: true, message: `Evento de prueba insertado en ${comp?.tblEventos || 'TBL_COMERCIA_EVENTS'}.` });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }

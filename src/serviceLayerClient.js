@@ -6,32 +6,51 @@ const { logger } = require('./logger');
 class ServiceLayerClient {
   constructor() {
     this.agent = new https.Agent({ rejectUnauthorized: false });
-    this.sessionCookies = null;
-    this.sessionId = null;
-    this.sessionExpiresAt = null;
-    this.isLoggingIn = false;
+    // Multi-company isolated sessions keyed by "baseUrl|companyDb|userName"
+    this.sessions = new Map();
   }
 
-  getConfig() {
+  getConfig(companyConfig = null) {
+    if (companyConfig?.sapServiceLayer) {
+      return companyConfig.sapServiceLayer;
+    }
     return getConfig().sapServiceLayer;
   }
 
-  async login(force = false) {
-    if (this.sessionCookies && !force && this.sessionExpiresAt && Date.now() < this.sessionExpiresAt) {
-      return this.sessionCookies;
+  getSessionKey(slConfig) {
+    return `${slConfig.baseUrl}|${slConfig.companyDb}|${slConfig.userName}`;
+  }
+
+  getSessionState(slConfig) {
+    const key = this.getSessionKey(slConfig);
+    if (!this.sessions.has(key)) {
+      this.sessions.set(key, {
+        sessionCookies: null,
+        sessionId: null,
+        sessionExpiresAt: null,
+        isLoggingIn: false
+      });
+    }
+    return this.sessions.get(key);
+  }
+
+  async login(force = false, companyConfig = null) {
+    const config = this.getConfig(companyConfig);
+    const state = this.getSessionState(config);
+
+    if (state.sessionCookies && !force && state.sessionExpiresAt && Date.now() < state.sessionExpiresAt) {
+      return state.sessionCookies;
     }
 
-    if (this.isLoggingIn) {
-      // Wait for ongoing login
-      while (this.isLoggingIn) {
+    if (state.isLoggingIn) {
+      while (state.isLoggingIn) {
         await new Promise(r => setTimeout(r, 200));
       }
-      return this.sessionCookies;
+      return state.sessionCookies;
     }
 
-    this.isLoggingIn = true;
+    state.isLoggingIn = true;
     try {
-      const config = this.getConfig();
       logger.info('Iniciando sesión en SAP Service Layer...', { url: config.baseUrl, companyDb: config.companyDb });
 
       const response = await axios.post(`${config.baseUrl}/Login`, {
@@ -48,46 +67,48 @@ class ServiceLayerClient {
         throw new Error('No se recibieron cookies de sesión desde SAP Service Layer');
       }
 
-      this.sessionCookies = setCookies.join('; ');
-      this.sessionId = response.data.SessionId;
+      state.sessionCookies = setCookies.join('; ');
+      state.sessionId = response.data.SessionId;
       const timeoutMinutes = response.data.SessionTimeout || 30;
-      // Expire 2 minutes earlier to prevent edge cases
-      this.sessionExpiresAt = Date.now() + (timeoutMinutes - 2) * 60 * 1000;
+      state.sessionExpiresAt = Date.now() + (timeoutMinutes - 2) * 60 * 1000;
 
       logger.info('Sesión en SAP Service Layer establecida con éxito', {
-        sessionId: this.sessionId,
-        version: response.data.Version
+        sessionId: state.sessionId,
+        version: response.data.Version,
+        companyDb: config.companyDb
       });
 
-      return this.sessionCookies;
+      return state.sessionCookies;
     } catch (err) {
       const errorMsg = err.response?.data?.error?.message?.value || err.message;
-      logger.error('Error al iniciar sesión en SAP Service Layer', { error: errorMsg });
-      throw new Error(`Error Service Layer Login: ${errorMsg}`);
+      logger.error('Error al iniciar sesión en SAP Service Layer', { error: errorMsg, companyDb: config.companyDb });
+      throw new Error(`Error Service Layer Login (${config.companyDb}): ${errorMsg}`);
     } finally {
-      this.isLoggingIn = false;
+      state.isLoggingIn = false;
     }
   }
 
-  async requestWithAuth(requestFn) {
+  async requestWithAuth(requestFn, companyConfig = null) {
+    const config = this.getConfig(companyConfig);
+    const state = this.getSessionState(config);
     try {
-      await this.login();
-      return await requestFn(this.sessionCookies);
+      const cookies = await this.login(false, companyConfig);
+      return await requestFn(cookies);
     } catch (err) {
       // If 401 Unauthorized or session expired, retry once after forcing login
       if (err.response && (err.response.status === 401 || err.response.data?.error?.code === 301)) {
-        logger.warn('Sesión de Service Layer expirada. Reintentando login...');
-        this.sessionCookies = null;
-        await this.login(true);
-        return await requestFn(this.sessionCookies);
+        logger.warn(`Sesión de Service Layer expirada (${config.companyDb}). Reintentando login...`);
+        state.sessionCookies = null;
+        const cookies = await this.login(true, companyConfig);
+        return await requestFn(cookies);
       }
       throw err;
     }
   }
 
-  async testConnection() {
+  async testConnection(companyConfig = null) {
     try {
-      const config = this.getConfig();
+      const config = this.getConfig(companyConfig);
       const loginRes = await axios.post(`${config.baseUrl}/Login`, {
         CompanyDB: config.companyDb,
         UserName: config.userName,
@@ -110,24 +131,45 @@ class ServiceLayerClient {
       return {
         success: false,
         message: errorMsg,
-        companyDb: this.getConfig().companyDb
+        companyDb: this.getConfig(companyConfig).companyDb
       };
     }
   }
 
-  async getObjectByTemplate(objectType, entryKey) {
+  async getObjectByTemplate(objectType, entryKey, companyConfig = null) {
     const rootConfig = getConfig();
-    const config = rootConfig.sapServiceLayer || {};
-    const slTemplates = rootConfig.templates?.sl || config.templates || [];
-    const template = slTemplates.find(t => 
-      String(t.ObjectType || '').trim() === String(objectType).trim() && 
-      String(t.MetodoHttpt || '').toUpperCase() === 'GET'
-    );
+    const config = this.getConfig(companyConfig);
+    const slTemplates = companyConfig?.templates?.sl || config.templates || rootConfig.templates?.sl || [];
+    const targetEmpresaId = companyConfig?.idEmpresa ?? rootConfig.ingestion?.empresaId ?? null;
 
-    let endpointPattern = "/BusinessPartners('{EntryKey}')";
-    if (template && template.EndPoint) {
-      endpointPattern = template.EndPoint;
+    // Prefer exact match by IdEmpresa + ObjectType + GET, then fallback to global (IdEmpresa == null)
+    let template = null;
+    if (targetEmpresaId !== null && targetEmpresaId !== undefined) {
+      template = slTemplates.find(t =>
+        String(t.ObjectType || '').trim() === String(objectType).trim() &&
+        String(t.MetodoHttpt || '').toUpperCase() === 'GET' &&
+        Number(t.IdEmpresa) === Number(targetEmpresaId)
+      );
     }
+    if (!template) {
+      template = slTemplates.find(t =>
+        String(t.ObjectType || '').trim() === String(objectType).trim() &&
+        String(t.MetodoHttpt || '').toUpperCase() === 'GET' &&
+        (t.IdEmpresa === null || t.IdEmpresa === undefined)
+      );
+    }
+    if (!template && (targetEmpresaId === null || targetEmpresaId === undefined)) {
+      template = slTemplates.find(t =>
+        String(t.ObjectType || '').trim() === String(objectType).trim() &&
+        String(t.MetodoHttpt || '').toUpperCase() === 'GET'
+      );
+    }
+
+    if (!template || !template.EndPoint) {
+      throw new Error(`No existe template TEMPLATESLSAP configurado para ObjectType='${objectType}' (IdEmpresa=${targetEmpresaId}, CompanyDB=${config.companyDb}).`);
+    }
+
+    const endpointPattern = template.EndPoint;
 
     const cleanKey = String(entryKey || '').trim();
     const safeKey = encodeURIComponent(cleanKey.replace(/'/g, "''"));
@@ -140,7 +182,7 @@ class ServiceLayerClient {
 
     const url = `${config.baseUrl}${path.startsWith('/') ? '' : '/'}${path}`;
 
-    logger.debug(`Consultando Service Layer para ObjectType='${objectType}' (${path})...`);
+    logger.debug(`Consultando Service Layer (${config.companyDb}, Empresa ${targetEmpresaId}) para ObjectType='${objectType}' (${path})...`);
 
     return await this.requestWithAuth(async (cookies) => {
       try {
@@ -168,7 +210,7 @@ class ServiceLayerClient {
         }
         throw err;
       }
-    });
+    }, companyConfig);
   }
 
   async getBusinessPartner(cardCode) {

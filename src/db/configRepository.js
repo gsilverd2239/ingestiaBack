@@ -198,9 +198,9 @@ async function deleteTemplateEmpresa(idEmpresa, metodoHttpt, objectType) {
 // ==========================================
 async function getAllTemplateSLSAP() {
   const res = await query(`
-    SELECT "CodeInstances", "MetodoHttpt", "EndPoint", "ObjectType", "ObjectDescr"
+    SELECT "CodeInstances", "IdEmpresa", "MetodoHttpt", "EndPoint", "ObjectType", "ObjectDescr"
     FROM ingestia."TEMPLATESLSAP"
-    ORDER BY "CodeInstances" ASC, "ObjectType" ASC, "MetodoHttpt" ASC
+    ORDER BY "IdEmpresa" ASC NULLS LAST, "CodeInstances" ASC, "ObjectType" ASC, "MetodoHttpt" ASC
   `);
   return res.rows;
 }
@@ -208,17 +208,19 @@ async function getAllTemplateSLSAP() {
 async function createTemplateSLSAP(data) {
   const {
     CodeInstances = 1,
+    IdEmpresa = null,
     MetodoHttpt = 'GET',
     EndPoint = "/BusinessPartners('{EntryKey}')",
     ObjectType = '2',
     ObjectDescr = 'Business Partner'
   } = data;
+  const parsedEmpresa = (IdEmpresa !== undefined && IdEmpresa !== null && String(IdEmpresa).trim() !== '') ? Number(IdEmpresa) : null;
   const res = await query(`
     INSERT INTO ingestia."TEMPLATESLSAP" (
-      "CodeInstances", "MetodoHttpt", "EndPoint", "ObjectType", "ObjectDescr"
-    ) VALUES ($1, $2, $3, $4, $5)
+      "CodeInstances", "IdEmpresa", "MetodoHttpt", "EndPoint", "ObjectType", "ObjectDescr"
+    ) VALUES ($1, $2, $3, $4, $5, $6)
     RETURNING *
-  `, [Number(CodeInstances) || 1, String(MetodoHttpt || 'GET').toUpperCase(), EndPoint, String(ObjectType), ObjectDescr]);
+  `, [Number(CodeInstances) || 1, parsedEmpresa, String(MetodoHttpt || 'GET').toUpperCase(), EndPoint, String(ObjectType), ObjectDescr]);
   return res.rows[0];
 }
 
@@ -227,24 +229,35 @@ async function updateTemplateSLSAP(codeInstances, metodoHttpt, data) {
     EndPoint,
     ObjectType = '2',
     ObjectDescr = 'Business Partner',
-    originalObjectType
+    IdEmpresa = null,
+    originalObjectType,
+    originalIdEmpresa
   } = data;
   const matchObjectType = originalObjectType || ObjectType;
+  const parsedEmpresa = (IdEmpresa !== undefined && IdEmpresa !== null && String(IdEmpresa).trim() !== '') ? Number(IdEmpresa) : null;
+  const matchEmpresa = (originalIdEmpresa !== undefined && originalIdEmpresa !== null && String(originalIdEmpresa).trim() !== '') ? Number(originalIdEmpresa) : null;
   const res = await query(`
     UPDATE ingestia."TEMPLATESLSAP"
-    SET "EndPoint" = $1, "ObjectType" = $2, "ObjectDescr" = $3
-    WHERE "CodeInstances" = $4 AND "MetodoHttpt" = $5 AND ("ObjectType" = $6 OR $6 IS NULL)
+    SET "EndPoint" = $1, "ObjectType" = $2, "ObjectDescr" = $3, "IdEmpresa" = $4
+    WHERE "CodeInstances" = $5
+      AND "MetodoHttpt" = $6
+      AND ("ObjectType" = $7 OR $7 IS NULL)
+      AND ($8::integer IS NULL OR "IdEmpresa" = $8::integer OR "IdEmpresa" IS NULL)
     RETURNING *
-  `, [EndPoint, String(ObjectType), ObjectDescr, Number(codeInstances) || 1, String(metodoHttpt || 'GET').toUpperCase(), matchObjectType]);
+  `, [EndPoint, String(ObjectType), ObjectDescr, parsedEmpresa, Number(codeInstances) || 1, String(metodoHttpt || 'GET').toUpperCase(), matchObjectType, matchEmpresa]);
   return res.rows[0];
 }
 
-async function deleteTemplateSLSAP(codeInstances, metodoHttpt, objectType) {
+async function deleteTemplateSLSAP(codeInstances, metodoHttpt, objectType, idEmpresa = null) {
+  const parsedEmpresa = (idEmpresa !== undefined && idEmpresa !== null && String(idEmpresa).trim() !== '') ? Number(idEmpresa) : null;
   const res = await query(`
     DELETE FROM ingestia."TEMPLATESLSAP"
-    WHERE "CodeInstances" = $1 AND "MetodoHttpt" = $2 AND ("ObjectType" = $3 OR $3 IS NULL)
+    WHERE "CodeInstances" = $1
+      AND "MetodoHttpt" = $2
+      AND ("ObjectType" = $3 OR $3 IS NULL)
+      AND ($4::integer IS NULL OR "IdEmpresa" = $4::integer)
     RETURNING *
-  `, [Number(codeInstances) || 1, String(metodoHttpt).toUpperCase(), objectType || null]);
+  `, [Number(codeInstances) || 1, String(metodoHttpt).toUpperCase(), objectType || null, parsedEmpresa]);
   return res.rows[0];
 }
 
@@ -356,11 +369,63 @@ async function loadRuntimeConfig() {
       logger.warn('Tablas de configuración en PostgreSQL están incompletas. Verifique DBINSTANCES, DBSAP y DBEMPRESA.');
     }
 
+    // Build isolated per-company runtime contexts by joining DBSAP -> DBINSTANCES + DBEMPRESA + TEMPLATES
+    const companies = dbsapList.map((sap) => {
+      const inst = instances.find(i => Number(i.CodeInstances) === Number(sap.CodeInstances)) || instances[0] || {};
+      const emp = empresas.find(e => Number(e.IdEmpresa) === Number(sap.IdEmpresa)) || {};
+      const empId = Number(sap.IdEmpresa);
+
+      const empTemplates = templateEmpresas.filter(t => Number(t.IdEmpresa) === empId);
+      const slTemplates = templateSLList.filter(t =>
+        Number(t.CodeInstances) === Number(sap.CodeInstances) &&
+        (t.IdEmpresa === null || t.IdEmpresa === undefined || Number(t.IdEmpresa) === empId)
+      );
+
+      const hanaNode = `${inst.ServerName || '172.19.0.88'}:${inst.ServerHanaPort || '30015'}`;
+      return {
+        idEmpresa: empId,
+        codeInstances: Number(sap.CodeInstances) || 1,
+        companyDb: sap.CompanyDB,
+        tblEventos: sap.TblEventos,
+        hana: {
+          serverNode: hanaNode,
+          uid: inst.HanaUser || 'SYSTEM',
+          pwd: inst.HanaPassword || 'Admin123',
+          schema: sap.CompanyDB,
+          table: sap.TblEventos
+        },
+        sapServiceLayer: {
+          baseUrl: (inst.ServiceLayer || 'https://172.19.0.88:50000/b1s/v1').replace(/\/+$/, ''),
+          companyDb: sap.CompanyDB,
+          userName: sap.UserName,
+          password: sap.Password,
+          sslValidate: false,
+          templates: slTemplates
+        },
+        ingestion: {
+          baseUrl: (emp.URLBase || '').replace(/\/+$/, ''),
+          empresaId: empId,
+          timeoutMs: emp.TimeOutMS || 15000,
+          batchSize: emp.LoteMaximoCiclo || 25,
+          pollIntervalSeconds: emp.IntervaloPollingS || 10,
+          templates: empTemplates
+        },
+        templates: {
+          sl: slTemplates,
+          empresa: empTemplates
+        }
+      };
+    });
+
+    const primaryCompany = companies[0] || null;
     const primaryInstance = instances[0] || {};
     const primarySap = dbsapList[0] || {};
-    const primaryEmpresa = empresas[0] || {};
+    // Match primaryEmpresa strictly to primarySap.IdEmpresa (never mismatched by sort order!)
+    const primaryEmpresa = empresas.find(e => Number(e.IdEmpresa) === Number(primarySap.IdEmpresa)) || empresas[0] || {};
 
-    const serverHanaNode = `${primaryInstance.ServerName || '172.19.0.88'}:${primaryInstance.ServerHanaPort || '30015'}`;
+    const serverHanaNode = primaryCompany
+      ? primaryCompany.hana.serverNode
+      : `${primaryInstance.ServerName || '172.19.0.88'}:${primaryInstance.ServerHanaPort || '30015'}`;
 
     return {
       service: {
@@ -369,14 +434,14 @@ async function loadRuntimeConfig() {
         batchSize: primaryEmpresa.LoteMaximoCiclo || 25,
         autoStart: true
       },
-      hana: {
+      hana: primaryCompany ? primaryCompany.hana : {
         serverNode: serverHanaNode,
         uid: primaryInstance.HanaUser || 'SYSTEM',
         pwd: primaryInstance.HanaPassword || 'Admin123',
         schema: primarySap.CompanyDB || 'FG_DESARROLLO',
         table: primarySap.TblEventos || 'TBL_COMERCIA_EVENTS'
       },
-      sapServiceLayer: {
+      sapServiceLayer: primaryCompany ? primaryCompany.sapServiceLayer : {
         baseUrl: (primaryInstance.ServiceLayer || 'https://172.19.0.88:50000/b1s/v1').replace(/\/+$/, ''),
         companyDb: primarySap.CompanyDB || 'FG_DESARROLLO',
         userName: primarySap.UserName || 'gualber',
@@ -384,12 +449,13 @@ async function loadRuntimeConfig() {
         sslValidate: false,
         templates: templateSLList
       },
-      ingestion: {
+      ingestion: primaryCompany ? primaryCompany.ingestion : {
         baseUrl: (primaryEmpresa.URLBase || 'https://api.comercia.pro/api/v1/admin').replace(/\/+$/, ''),
         empresaId: primaryEmpresa.IdEmpresa || 2,
         timeoutMs: primaryEmpresa.TimeOutMS || 15000,
         templates: templateEmpresas
       },
+      companies,
       telegram: telegramConfig,
       templates: {
         sl: templateSLList,

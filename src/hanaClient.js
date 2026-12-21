@@ -7,8 +7,8 @@ class HanaClient {
     this.connection = null;
   }
 
-  getConnParams() {
-    const config = getConfig().hana;
+  getConnParams(hanaConfig = null) {
+    const config = hanaConfig || getConfig().hana;
     return {
       serverNode: config.serverNode,
       uid: config.uid,
@@ -17,17 +17,17 @@ class HanaClient {
     };
   }
 
-  getSchemaAndTable() {
-    const config = getConfig().hana;
+  getSchemaAndTable(hanaConfig = null) {
+    const config = hanaConfig || getConfig().hana;
     const schema = config.schema || 'FG_DESARROLLO';
     const table = config.table || 'TBL_COMERCIA_EVENTS';
     return `"${schema}"."${table}"`;
   }
 
-  async createConnection() {
+  async createConnection(hanaConfig = null) {
     return new Promise((resolve, reject) => {
       const conn = hana.createConnection();
-      conn.connect(this.getConnParams(), (err) => {
+      conn.connect(this.getConnParams(hanaConfig), (err) => {
         if (err) {
           return reject(err);
         }
@@ -36,10 +36,10 @@ class HanaClient {
     });
   }
 
-  async executeQuery(sql, params = []) {
+  async executeQuery(sql, params = [], hanaConfig = null) {
     let conn = null;
     try {
-      conn = await this.createConnection();
+      conn = await this.createConnection(hanaConfig);
       return await new Promise((resolve, reject) => {
         conn.exec(sql, params, (err, rows) => {
           if (err) return reject(err);
@@ -57,9 +57,9 @@ class HanaClient {
     }
   }
 
-  async testConnection() {
+  async testConnection(hanaConfig = null) {
     try {
-      const conn = await this.createConnection();
+      const conn = await this.createConnection(hanaConfig);
       const versionResult = await new Promise((resolve, reject) => {
         conn.exec('SELECT VERSION FROM SYS.M_DATABASE', (err, rows) => {
           if (err) return reject(err);
@@ -71,20 +71,20 @@ class HanaClient {
         success: true,
         message: 'Conexión a SAP HANA exitosa',
         version: versionResult && versionResult[0] ? versionResult[0].VERSION : 'HANA DB',
-        serverNode: this.getConnParams().serverNode
+        serverNode: this.getConnParams(hanaConfig).serverNode
       };
     } catch (err) {
       logger.error('Error al probar conexión HANA', { error: err.message });
       return {
         success: false,
         message: err.message,
-        serverNode: this.getConnParams().serverNode
+        serverNode: this.getConnParams(hanaConfig).serverNode
       };
     }
   }
 
-  async getPendingEvents(batchSize = 25) {
-    const table = this.getSchemaAndTable();
+  async getPendingEvents(batchSize = 25, hanaConfig = null) {
+    const table = this.getSchemaAndTable(hanaConfig);
     const sql = `
       SELECT "EventID", "ObjectType", "EntryKey", "Action", "CreatedAt", "Processed", "ProcessedAt"
       FROM ${table}
@@ -92,11 +92,11 @@ class HanaClient {
       ORDER BY "EventID" ASC
       LIMIT ?
     `;
-    return await this.executeQuery(sql, [batchSize]);
+    return await this.executeQuery(sql, [batchSize], hanaConfig);
   }
 
-  async getRecentEvents(limit = 50, filter = 'all') {
-    const table = this.getSchemaAndTable();
+  async getRecentEvents(limit = 50, filter = 'all', hanaConfig = null) {
+    const table = this.getSchemaAndTable(hanaConfig);
     let whereClause = '';
     if (filter === 'pending') {
       whereClause = 'WHERE "Processed" = 0 OR "Processed" IS NULL';
@@ -111,40 +111,40 @@ class HanaClient {
       ORDER BY "EventID" DESC
       LIMIT ?
     `;
-    return await this.executeQuery(sql, [limit]);
+    return await this.executeQuery(sql, [limit], hanaConfig);
   }
 
-  async markEventProcessed(eventId) {
-    const table = this.getSchemaAndTable();
+  async markEventProcessed(eventId, hanaConfig = null) {
+    const table = this.getSchemaAndTable(hanaConfig);
     const sql = `
       UPDATE ${table}
       SET "Processed" = 1, "ProcessedAt" = CURRENT_TIMESTAMP
       WHERE "EventID" = ?
     `;
-    return await this.executeQuery(sql, [eventId]);
+    return await this.executeQuery(sql, [eventId], hanaConfig);
   }
 
-  async resetEvent(eventId) {
-    const table = this.getSchemaAndTable();
+  async resetEvent(eventId, hanaConfig = null) {
+    const table = this.getSchemaAndTable(hanaConfig);
     const sql = `
       UPDATE ${table}
       SET "Processed" = 0, "ProcessedAt" = NULL
       WHERE "EventID" = ?
     `;
-    return await this.executeQuery(sql, [eventId]);
+    return await this.executeQuery(sql, [eventId], hanaConfig);
   }
 
-  async insertTestEvent(objectType = '2', entryKey = 'CC0102868', action = 'U') {
-    const table = this.getSchemaAndTable();
+  async insertTestEvent(objectType = '2', entryKey = 'CC0102868', action = 'U', hanaConfig = null) {
+    const table = this.getSchemaAndTable(hanaConfig);
     const sql = `
       INSERT INTO ${table} ("ObjectType", "EntryKey", "Action", "CreatedAt", "Processed")
       VALUES (?, ?, ?, CURRENT_TIMESTAMP, 0)
     `;
-    return await this.executeQuery(sql, [objectType, entryKey, action]);
+    return await this.executeQuery(sql, [objectType, entryKey, action], hanaConfig);
   }
 
-  async getStats() {
-    const table = this.getSchemaAndTable();
+  async getStats(hanaConfig = null) {
+    const table = this.getSchemaAndTable(hanaConfig);
     const sql = `
       SELECT 
         COUNT(*) AS "total",
@@ -152,7 +152,7 @@ class HanaClient {
         SUM(CASE WHEN "Processed" = 0 OR "Processed" IS NULL THEN 1 ELSE 0 END) AS "pending"
       FROM ${table}
     `;
-    const rows = await this.executeQuery(sql);
+    const rows = await this.executeQuery(sql, [], hanaConfig);
     if (rows && rows.length > 0) {
       return {
         total: Number(rows[0].total || 0),

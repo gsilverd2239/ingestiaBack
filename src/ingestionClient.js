@@ -4,20 +4,43 @@ const { logger } = require('./logger');
 const { transformItem, transformBusinessPartner, transformAddress } = require('./transformer');
 
 class IngestionClient {
-  getConfig() {
+  getConfig(companyConfig = null) {
+    if (companyConfig?.ingestion) {
+      return companyConfig.ingestion;
+    }
     return getConfig().ingestion;
   }
 
-  getEndpointUrl(action = 'U', cardCode = '', objectType = '2') {
+  getEmpresaTemplates(companyConfig = null) {
     const rootConfig = getConfig();
-    const config = rootConfig.ingestion || {};
-    const empresaId = config.empresaId || 2;
+    if (companyConfig?.templates?.empresa) {
+      return companyConfig.templates.empresa;
+    }
+    const config = this.getConfig(companyConfig);
+    const allTemplates = config.templates || rootConfig.templates?.empresa || [];
+    const targetEmpresaId = companyConfig?.idEmpresa ?? config.empresaId;
+    if (targetEmpresaId !== undefined && targetEmpresaId !== null) {
+      return allTemplates.filter(t => Number(t.IdEmpresa) === Number(targetEmpresaId));
+    }
+    return allTemplates;
+  }
+
+  isComerciaCompany(companyConfig = null) {
+    const config = this.getConfig(companyConfig);
+    const empresaId = companyConfig?.idEmpresa ?? config.empresaId;
+    const baseUrl = String(config.baseUrl || '').toLowerCase();
+    return Number(empresaId) === 2 || baseUrl.includes('comercia.pro');
+  }
+
+  getEndpointUrl(action = 'U', cardCode = '', objectType = '2', companyConfig = null) {
+    const config = this.getConfig(companyConfig) || {};
+    const empresaId = companyConfig?.idEmpresa ?? config.empresaId ?? 2;
     const baseUrl = (config.baseUrl || '').replace(/\/+$/, '');
     const isAdd = String(action).toUpperCase() === 'A';
     const method = isAdd ? 'POST' : 'PUT';
 
-    // Search template configured in PostgreSQL for this ObjectType and Method
-    const empresaTemplates = rootConfig.templates?.empresa || config.templates || [];
+    // Search template configured in PostgreSQL strictly for THIS IdEmpresa + ObjectType + Method
+    const empresaTemplates = this.getEmpresaTemplates(companyConfig);
     let template = empresaTemplates.find(t => 
       String(t.ObjectType || '').trim() === String(objectType).trim() && 
       String(t.MetodoHttpt || '').toUpperCase() === method
@@ -83,10 +106,9 @@ class IngestionClient {
    * 1. Cabecera del Artículo -> tbl_oitm (POST para 'A', PUT para 'U', con smart fallback)
    * 2. Lista de Precios -> tbl_itm1 (POST para 'A', PUT para 'U', con smart fallback por cada PriceList)
    */
-  async sendItemWithPrices(sapRawItem, action = 'U', options = {}) {
-    const rootConfig = getConfig();
-    const config = rootConfig.ingestion || {};
-    const empresaId = config.empresaId || 2;
+  async sendItemWithPrices(sapRawItem, action = 'U', options = {}, companyConfig = null) {
+    const config = this.getConfig(companyConfig) || {};
+    const empresaId = companyConfig?.idEmpresa ?? config.empresaId ?? 2;
     const baseUrl = (config.baseUrl || 'https://api.comercia.pro/api/v1/admin').replace(/\/+$/, '');
     const timeoutMs = config.timeoutMs || 15000;
     const isAdd = String(action).toUpperCase() === 'A';
@@ -277,10 +299,9 @@ class IngestionClient {
    * 1. Cabecera del Socio -> tbl_ocrd (POST para 'A', PUT para 'U', con smart fallback)
    * 2. Direcciones del Socio -> tbl_crd1 (POST para 'A', PUT para 'U', con selector de dirección existente)
    */
-  async sendBusinessPartnerWithAddresses(sapRawBP, action = 'U') {
-    const rootConfig = getConfig();
-    const config = rootConfig.ingestion || {};
-    const empresaId = config.empresaId || 2;
+  async sendBusinessPartnerWithAddresses(sapRawBP, action = 'U', companyConfig = null) {
+    const config = this.getConfig(companyConfig) || {};
+    const empresaId = companyConfig?.idEmpresa ?? config.empresaId ?? 2;
     const baseUrl = (config.baseUrl || 'https://api.comercia.pro/api/v1/admin').replace(/\/+$/, '');
     const timeoutMs = config.timeoutMs || 15000;
     const isAdd = String(action).toUpperCase() === 'A';
@@ -455,32 +476,32 @@ class IngestionClient {
     }
   }
 
-  async sendPayload(payload, action = 'U', objectType = '2', entryKey = '', rawData = null) {
+  async sendPayload(payload, action = 'U', objectType = '2', entryKey = '', rawData = null, companyConfig = null) {
     const typeStr = String(objectType || '').trim().toUpperCase();
+    const isComercia = this.isComerciaCompany(companyConfig);
 
-    // Si es ObjectType 2 (Socios de Negocio / OCRD), ejecutar lógica ENDURO dual (tbl_ocrd + tbl_crd1)
-    if (typeStr === '2' || typeStr === 'OCRD' || typeStr === 'BUSINESSPARTNERS') {
-      return await this.sendBusinessPartnerWithAddresses(rawData || payload, action);
+    // Si es Comercia (IdEmpresa 2) y ObjectType 2 (Socios de Negocio / OCRD), ejecutar lógica ENDURO dual (tbl_ocrd + tbl_crd1)
+    if (isComercia && (typeStr === '2' || typeStr === 'OCRD' || typeStr === 'BUSINESSPARTNERS')) {
+      return await this.sendBusinessPartnerWithAddresses(rawData || payload, action, companyConfig);
     }
 
-    // Si es ObjectType 4 (Artículos), ejecutar lógica ENDURO dual (tbl_oitm + tbl_itm1)
-    if (typeStr === '4' || typeStr === 'OITM' || typeStr === 'ITEMS') {
-      return await this.sendItemWithPrices(rawData || payload, action);
+    // Si es Comercia (IdEmpresa 2) y ObjectType 4 (Artículos), ejecutar lógica ENDURO dual (tbl_oitm + tbl_itm1)
+    if (isComercia && (typeStr === '4' || typeStr === 'OITM' || typeStr === 'ITEMS')) {
+      return await this.sendItemWithPrices(rawData || payload, action, {}, companyConfig);
     }
 
-    const rawKey = entryKey || payload?.CardCode || payload?.ItemCode || payload?.Code || payload?.ListNum || payload?.Number || payload?.ItmsGrpCod || payload?.AgentCode || payload?.EntryKey || payload?.Id || '';
+    const rawKey = entryKey || payload?.CardCode || payload?.ItemCode || payload?.Code || payload?.ListNum || payload?.Number || payload?.ItmsGrpCod || payload?.AgentCode || payload?.EntryKey || payload?.Id || payload?.documentos?.[0]?.doc_entry || '';
     const recordKey = String(rawKey || '').trim();
     if (!payload || !recordKey) {
-      throw new Error('Payload inválido: CardCode, ItemCode, Code, ListNum, Number o AgentCode es requerido.');
+      throw new Error('Payload inválido: CardCode, ItemCode, Code, ListNum, Number, AgentCode o EntryKey es requerido.');
     }
 
-    const config = this.getConfig();
+    const config = this.getConfig(companyConfig);
     let isAdd = String(action).toUpperCase() === 'A';
     let method = isAdd ? 'POST' : 'PUT';
 
-    // Determinar si el template configurado para este ObjectType define un método HTTP específico (ej: PATCH, PUT, POST)
-    const rootConfig = getConfig();
-    const empresaTemplates = rootConfig.templates?.empresa || config.templates || [];
+    // Determinar si el template configurado para esta empresa y ObjectType define un método HTTP específico (ej: PATCH, PUT, POST)
+    const empresaTemplates = this.getEmpresaTemplates(companyConfig);
     let matchedTemplate = empresaTemplates.find(t => 
       String(t.ObjectType || '').trim() === String(objectType).trim() && 
       String(t.MetodoHttpt || '').toUpperCase() === method
@@ -497,14 +518,12 @@ class IngestionClient {
       method = String(matchedTemplate.MetodoHttpt).toUpperCase();
     }
 
-    let url = this.getEndpointUrl(action, recordKey, objectType);
+    let url = this.getEndpointUrl(action, recordKey, objectType, companyConfig);
 
     // Smart technical ID resolution:
     // If the configured endpoint uses {id} (e.g. tbl_opln/{id}, tbl_oslp/{id}, tbl_ocrg/{id}),
     // the route parameter {id} is the surrogate internal table ID, NOT the business key (e.g. ListNum=17).
     if (!isAdd) {
-      const rootConfig = getConfig();
-      const empresaTemplates = rootConfig.templates?.empresa || config.templates || [];
       const putTemplate = empresaTemplates.find(t => 
         String(t.ObjectType || '').trim() === String(objectType).trim() && 
         String(t.MetodoHttpt || '').toUpperCase() === 'PUT'
@@ -512,7 +531,7 @@ class IngestionClient {
 
       if (putTemplate && putTemplate.EndPoint && /\{id\}/i.test(putTemplate.EndPoint)) {
         try {
-          const collectionUrl = this.getEndpointUrl('A', recordKey, objectType).replace(/\/+$/, '');
+          const collectionUrl = this.getEndpointUrl('A', recordKey, objectType, companyConfig).replace(/\/+$/, '');
           const searchRes = await axios.get(`${collectionUrl}?buscar=${encodeURIComponent(recordKey)}`, {
             timeout: config.timeoutMs || 10000
           });
@@ -522,13 +541,13 @@ class IngestionClient {
           });
 
           if (match && match.id) {
-            url = this.getEndpointUrl(action, match.id, objectType);
+            url = this.getEndpointUrl(action, match.id, objectType, companyConfig);
             logger.info(`Resuelto ID técnico para ObjectType='${objectType}' (clave=${recordKey} -> id=${match.id}): ${url}`);
           } else {
             logger.warn(`Registro con clave ${recordKey} no encontrado para ${objectType} en ${collectionUrl}. Cambiando a inserción (POST)...`);
             isAdd = true;
             method = 'POST';
-            url = this.getEndpointUrl('A', recordKey, objectType);
+            url = this.getEndpointUrl('A', recordKey, objectType, companyConfig);
           }
         } catch (searchErr) {
           logger.warn(`No se pudo resolver ID técnico para ${objectType} (${searchErr.message}), usando endpoint directo.`);
@@ -580,7 +599,7 @@ class IngestionClient {
       // Smart Fallback 1: Si es ADD ('A' / POST) pero ya existe (HTTP 409 Conflict), intentar actualización (PUT)
       if (isAdd && method === 'POST' && statusCode === 409) {
         logger.warn(`Registro ${recordKey} ya existe en Ingestión (HTTP 409). Aplicando actualización alternativa (PUT)...`);
-        const fallbackUrl = this.getEndpointUrl('U', recordKey, objectType);
+        const fallbackUrl = this.getEndpointUrl('U', recordKey, objectType, companyConfig);
         try {
           const fallbackRes = await axios.put(fallbackUrl, payload, {
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
@@ -609,7 +628,7 @@ class IngestionClient {
       // Smart Fallback 2: Si es UPDATE ('U' / PUT) pero no existe (HTTP 404 Not Found), intentar creación (POST)
       if (!isAdd && method === 'PUT' && statusCode === 404) {
         logger.warn(`Registro ${recordKey} no encontrado para actualizar (HTTP 404). Creándolo mediante inserción alternativa (POST)...`);
-        const fallbackUrl = this.getEndpointUrl('A', recordKey, objectType);
+        const fallbackUrl = this.getEndpointUrl('A', recordKey, objectType, companyConfig);
         try {
           const fallbackRes = await axios.post(fallbackUrl, payload, {
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },

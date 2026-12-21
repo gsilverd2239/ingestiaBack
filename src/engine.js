@@ -85,19 +85,38 @@ class IngestionEngine {
     this.lastPollAt = new Date().toISOString();
 
     try {
-      const batchSize = getConfig().service.batchSize || 25;
-      const pendingEvents = await hanaClient.getPendingEvents(batchSize);
+      const rootConfig = getConfig();
+      const companies = (Array.isArray(rootConfig.companies) && rootConfig.companies.length > 0)
+        ? rootConfig.companies
+        : [{
+            idEmpresa: rootConfig.ingestion?.empresaId || 2,
+            companyDb: rootConfig.hana?.schema,
+            tblEventos: rootConfig.hana?.table,
+            hana: rootConfig.hana,
+            sapServiceLayer: rootConfig.sapServiceLayer,
+            ingestion: rootConfig.ingestion,
+            templates: rootConfig.templates
+          }];
 
-      if (!pendingEvents || pendingEvents.length === 0) {
-        logger.debug('No hay eventos pendientes en TBL_COMERCIA_EVENTS.');
-        return;
-      }
+      for (const companyConfig of companies) {
+        try {
+          const batchSize = companyConfig.ingestion?.batchSize || rootConfig.service.batchSize || 25;
+          const pendingEvents = await hanaClient.getPendingEvents(batchSize, companyConfig.hana);
 
-      logger.info(`Detectados ${pendingEvents.length} eventos pendientes en HANA para procesar.`);
-      this.stats.totalPolled += pendingEvents.length;
+          if (!pendingEvents || pendingEvents.length === 0) {
+            logger.debug(`[Empresa ${companyConfig.idEmpresa} | ${companyConfig.companyDb}] No hay eventos pendientes en ${companyConfig.tblEventos}.`);
+            continue;
+          }
 
-      for (const event of pendingEvents) {
-        await this.processEvent(event);
+          logger.info(`[Empresa ${companyConfig.idEmpresa} | ${companyConfig.companyDb}] Detectados ${pendingEvents.length} eventos pendientes en ${companyConfig.tblEventos} para procesar.`);
+          this.stats.totalPolled += pendingEvents.length;
+
+          for (const event of pendingEvents) {
+            await this.processEvent(event, companyConfig);
+          }
+        } catch (companyErr) {
+          logger.error(`[Empresa ${companyConfig.idEmpresa} | ${companyConfig.companyDb}] Error durante la lectura de eventos HANA`, { error: companyErr.message });
+        }
       }
     } catch (err) {
       logger.error('Error durante el ciclo de lectura de eventos HANA', { error: err.message });
@@ -106,49 +125,62 @@ class IngestionEngine {
     }
   }
 
-  async processEvent(event) {
+  async processEvent(event, companyConfig = null) {
     const { EventID, ObjectType, EntryKey, Action } = event;
     const objectTypeStr = String(ObjectType).trim();
     const entryKeyClean = String(EntryKey || '').trim();
     const startTime = Date.now();
+    const rootConfig = getConfig();
+    const effectiveCompany = companyConfig || {
+      idEmpresa: rootConfig.ingestion?.empresaId || 2,
+      companyDb: rootConfig.hana?.schema,
+      tblEventos: rootConfig.hana?.table,
+      hana: rootConfig.hana,
+      sapServiceLayer: rootConfig.sapServiceLayer,
+      ingestion: rootConfig.ingestion,
+      templates: rootConfig.templates
+    };
+    const empresaId = effectiveCompany.idEmpresa;
+    const companyDb = effectiveCompany.companyDb;
+    const empresaTemplates = effectiveCompany.templates?.empresa || effectiveCompany.ingestion?.templates || [];
+    const isComercia = Number(empresaId) === 2 || String(effectiveCompany.ingestion?.baseUrl || '').toLowerCase().includes('comercia.pro');
 
-    logger.info(`Procesando EventID=${EventID} | ObjectType=${objectTypeStr} | EntryKey=${entryKeyClean} | Action=${Action}`);
+    logger.info(`[Empresa ${empresaId} | ${companyDb}] Procesando EventID=${EventID} | ObjectType=${objectTypeStr} | EntryKey=${entryKeyClean} | Action=${Action}`);
 
     try {
-      // 1. Fetch from SAP B1 Service Layer using dynamic template for ObjectType
-      const rawData = await serviceLayerClient.getObjectByTemplate(objectTypeStr, entryKeyClean);
+      // 1. Fetch from SAP B1 Service Layer using dynamic template for THIS company + ObjectType
+      const rawData = await serviceLayerClient.getObjectByTemplate(objectTypeStr, entryKeyClean, effectiveCompany);
 
       let ingestRes;
-      const isObjectType2 = objectTypeStr === '2' || objectTypeStr.toUpperCase() === 'OCRD' || objectTypeStr.toUpperCase() === 'BUSINESSPARTNERS';
-      const isObjectType4 = objectTypeStr === '4' || objectTypeStr.toUpperCase() === 'OITM' || objectTypeStr.toUpperCase() === 'ITEMS';
-      const isObjectType13 = objectTypeStr === '13' || objectTypeStr.toUpperCase() === 'OINV' || objectTypeStr.toUpperCase() === 'INVOICE';
+      const isObjectType2 = isComercia && (objectTypeStr === '2' || objectTypeStr.toUpperCase() === 'OCRD' || objectTypeStr.toUpperCase() === 'BUSINESSPARTNERS');
+      const isObjectType4 = isComercia && (objectTypeStr === '4' || objectTypeStr.toUpperCase() === 'OITM' || objectTypeStr.toUpperCase() === 'ITEMS');
+      const isObjectType13 = isComercia && (objectTypeStr === '13' || objectTypeStr.toUpperCase() === 'OINV' || objectTypeStr.toUpperCase() === 'INVOICE');
 
       if (isObjectType2) {
-        // ENDURO: Para ObjectType 2 (OCRD), sincronizar directamente tbl_ocrd y tbl_crd1 en código sin consultar TEMPLATEEMPRESA de PostgreSQL
-        logger.info(`[ObjectType 2 - ENDURO] Procesando OCRD y CRD1 directamente en código para EntryKey=${entryKeyClean} (Action=${Action})...`);
-        ingestRes = await ingestionClient.sendBusinessPartnerWithAddresses(rawData, Action);
+        // ENDURO (Comercia): Para ObjectType 2 (OCRD), sincronizar directamente tbl_ocrd y tbl_crd1 en código
+        logger.info(`[Empresa ${empresaId} | ObjectType 2 - ENDURO] Procesando OCRD y CRD1 directamente en código para EntryKey=${entryKeyClean} (Action=${Action})...`);
+        ingestRes = await ingestionClient.sendBusinessPartnerWithAddresses(rawData, Action, effectiveCompany);
       } else if (isObjectType4) {
-        // ENDURO: Para ObjectType 4 (OITM), sincronizar directamente tbl_oitm y tbl_itm1 en código
-        const rootConfig = getConfig();
+        // ENDURO (Comercia): Para ObjectType 4 (OITM), sincronizar directamente tbl_oitm y tbl_itm1 en código
         const isAdd = String(Action).toUpperCase() === 'A';
         const method = isAdd ? 'POST' : 'PUT';
-        const empresaTemplates = rootConfig.templates?.empresa || rootConfig.ingestion?.templates || [];
         const empTemplate = empresaTemplates.find(t => 
           String(t.ObjectType || '').trim().toUpperCase() === '4' && 
           String(t.MetodoHttpt || '').toUpperCase() === method
         );
-        logger.info(`[ObjectType 4 - ENDURO] Procesando OITM e ITM1 directamente en código para EntryKey=${entryKeyClean} (Action=${Action})...`);
-        ingestRes = await ingestionClient.sendItemWithPrices(rawData, Action, empTemplate?.BodyTemplate);
+        logger.info(`[Empresa ${empresaId} | ObjectType 4 - ENDURO] Procesando OITM e ITM1 directamente en código para EntryKey=${entryKeyClean} (Action=${Action})...`);
+        ingestRes = await ingestionClient.sendItemWithPrices(rawData, Action, empTemplate?.BodyTemplate, effectiveCompany);
       } else if (isObjectType13) {
-        // Objeto SAP 13: Factura de Clientes (OINV) -> Notificar en Comercia que el pedido tiene facturaSap: true
-        // rawData proviene de la consulta SL tbl_OV_FromFactura: { value: [ { docentry: 3913013, facturaSap: 'true' } ] }
+        // Objeto SAP 13 (Comercia): Factura de Clientes (OINV) -> Notificar en Comercia que el pedido tiene facturaSap: true
         const values = rawData?.value || (Array.isArray(rawData) ? rawData : []);
         if (Array.isArray(values) && values.length === 0) {
-          logger.info(`[ObjectType 13] Factura ${entryKeyClean} (EventID=${EventID}) no proviene de un pedido migrado por Comercia (sin docentry). Omitiendo sincronización.`);
-          await hanaClient.markEventProcessed(EventID);
+          logger.info(`[Empresa ${empresaId} | ObjectType 13] Factura ${entryKeyClean} (EventID=${EventID}) no proviene de un pedido migrado por Comercia (sin docentry). Omitiendo sincronización.`);
+          await hanaClient.markEventProcessed(EventID, effectiveCompany.hana);
           this.stats.totalSuccess++;
           const record = {
             eventId: EventID,
+            idEmpresa: empresaId,
+            companyDb,
             objectType: objectTypeStr,
             entryKey: entryKeyClean,
             action: Action,
@@ -164,23 +196,19 @@ class IngestionEngine {
         }
 
         const orderDocEntry = values[0]?.docentry || values[0]?.DocEntry || entryKeyClean;
-        const rootConfig = getConfig();
-        const empresaTemplates = rootConfig.templates?.empresa || rootConfig.ingestion?.templates || [];
         const empTemplate = empresaTemplates.find(t => 
           String(t.ObjectType || '').trim().toUpperCase() === '13' && 
           ['PATCH', 'PUT', 'POST'].includes(String(t.MetodoHttpt || '').toUpperCase())
         ) || empresaTemplates.find(t => String(t.ObjectType || '').trim().toUpperCase() === '13');
 
         const targetMethod = empTemplate?.MetodoHttpt ? empTemplate.MetodoHttpt.toUpperCase() : 'PATCH';
-        logger.info(`[ObjectType 13] Notificando factura SAP ${entryKeyClean} para Pedido DocEntry=${orderDocEntry} (Action=${Action}, Método=${targetMethod})...`);
+        logger.info(`[Empresa ${empresaId} | ObjectType 13] Notificando factura SAP ${entryKeyClean} para Pedido DocEntry=${orderDocEntry} (Action=${Action}, Método=${targetMethod})...`);
         const transformedPayload = transformByObjectType('13', rawData, empTemplate?.BodyTemplate || { facturaSap: true });
-        ingestRes = await ingestionClient.sendPayload(transformedPayload, Action, '13', orderDocEntry, rawData);
+        ingestRes = await ingestionClient.sendPayload(transformedPayload, Action, '13', orderDocEntry, rawData, effectiveCompany);
       } else {
-        // Find template for BodyTemplate shape matching if needed
-        const rootConfig = getConfig();
+        // Find template for THIS company for BodyTemplate shape matching
         const isAdd = String(Action).toUpperCase() === 'A';
         const method = isAdd ? 'POST' : 'PUT';
-        const empresaTemplates = rootConfig.templates?.empresa || rootConfig.ingestion?.templates || [];
         let empTemplate = empresaTemplates.find(t => 
           String(t.ObjectType || '').trim().toUpperCase() === String(objectTypeStr).trim().toUpperCase() && 
           String(t.MetodoHttpt || '').toUpperCase() === method
@@ -194,20 +222,26 @@ class IngestionEngine {
           );
         }
 
+        if (!empTemplate) {
+          throw new Error(`No existe template TEMPLATEEMPRESA configurado para IdEmpresa=${empresaId}, ObjectType='${objectTypeStr}'.`);
+        }
+
         // 2. Transform into required Ingestion API payload
         const transformedPayload = transformByObjectType(objectTypeStr, rawData, empTemplate?.BodyTemplate);
 
-        // 3. Send to Ingestion API (POST if Action === 'A', PUT if Action === 'U') using ObjectType template
-        ingestRes = await ingestionClient.sendPayload(transformedPayload, Action, objectTypeStr, entryKeyClean, rawData);
+        // 3. Send to Ingestion API using THIS company's config & template
+        ingestRes = await ingestionClient.sendPayload(transformedPayload, Action, objectTypeStr, entryKeyClean, rawData, effectiveCompany);
       }
 
       if (ingestRes.success) {
-        // 4. Mark event as processed in SAP HANA
-        await hanaClient.markEventProcessed(EventID);
+        // 4. Mark event as processed in SAP HANA for THIS company
+        await hanaClient.markEventProcessed(EventID, effectiveCompany.hana);
         this.stats.totalSuccess++;
 
         const record = {
           eventId: EventID,
+          idEmpresa: empresaId,
+          companyDb,
           objectType: objectTypeStr,
           entryKey: entryKeyClean,
           action: Action,
@@ -238,16 +272,18 @@ class IngestionEngine {
         }
 
         if (isObjectType2) {
-          logger.info(`Evento ${EventID} (ObjectType=2 [OCRD+CRD1], Action=${Action}) procesado exitosamente: tbl_ocrd (${ingestRes.method}), ${ingestRes.crd1Count || 0} direcciones sincronizadas en tbl_crd1.`);
+          logger.info(`[Empresa ${empresaId}] Evento ${EventID} (ObjectType=2 [OCRD+CRD1], Action=${Action}) procesado exitosamente: tbl_ocrd (${ingestRes.method}), ${ingestRes.crd1Count || 0} direcciones sincronizadas en tbl_crd1.`);
         } else if (isObjectType4) {
-          logger.info(`Evento ${EventID} (ObjectType=4 [OITM+ITM1], Action=${Action}) procesado exitosamente: tbl_oitm (${ingestRes.method}), ${ingestRes.itm1Count || 0} listas de precios sincronizadas en tbl_itm1.`);
+          logger.info(`[Empresa ${empresaId}] Evento ${EventID} (ObjectType=4 [OITM+ITM1], Action=${Action}) procesado exitosamente: tbl_oitm (${ingestRes.method}), ${ingestRes.itm1Count || 0} listas de precios sincronizadas en tbl_itm1.`);
         } else {
-          logger.info(`Evento ${EventID} (ObjectType=${objectTypeStr}, Action=${Action}) procesado y marcado exitosamente en HANA.`);
+          logger.info(`[Empresa ${empresaId}] Evento ${EventID} (ObjectType=${objectTypeStr}, Action=${Action}) procesado y marcado exitosamente en HANA (${companyDb}).`);
         }
       } else {
         this.stats.totalFailed++;
         const record = {
           eventId: EventID,
+          idEmpresa: empresaId,
+          companyDb,
           objectType: objectTypeStr,
           entryKey: entryKeyClean,
           action: Action,

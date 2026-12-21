@@ -277,14 +277,188 @@ function transformItemGroup(data) {
 }
 
 /**
- * Intelligent transformer using BodyTemplate from PostgreSQL configuration
+/**
+ * Normalizes SAP date formats (YYYYMMDD, ISO datetime, YYYY-MM-DD) to YYYY-MM-DD
+ */
+function formatDateISO(val) {
+  if (val === undefined || val === null) return null;
+  const str = String(val).trim();
+  if (!str) return null;
+  if (/^\d{8}$/.test(str)) {
+    return `${str.slice(0, 4)}-${str.slice(4, 6)}-${str.slice(6, 8)}`;
+  }
+  const isoMatch = str.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (isoMatch) {
+    return isoMatch[1];
+  }
+  return str;
+}
+
+/**
+ * Coerces a raw value from SAP to match the target type of a template sample value.
+ * Preserves null when SAP returns null/undefined/empty string (never injects dummy placeholder text).
+ */
+function coerceDocumentValue(val, sampleVal) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'string' && val.trim() === '') return null;
+
+  if (sampleVal === null || sampleVal === undefined) {
+    return typeof val === 'string' ? val.trim() : val;
+  }
+
+  if (typeof sampleVal === 'number') {
+    const num = Number(val);
+    if (isNaN(num)) return null;
+    return Number.isInteger(sampleVal) ? Math.round(num) : num;
+  }
+
+  if (typeof sampleVal === 'boolean') {
+    return toYesNo(val) === 'Y';
+  }
+
+  if (typeof sampleVal === 'string') {
+    const sampleTrim = sampleVal.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(sampleTrim)) {
+      return formatDateISO(val);
+    }
+    return String(val).trim();
+  }
+
+  return val;
+}
+
+/**
+ * Transforms flat joined SQLQueryResult rows (header + Linea* detail columns)
+ * into a nested document payload matching BodyTemplate shapes like:
+ * { documentos: [ { ...headerFields, lineas: [ { ...lineFields } ] } ] }
+ * Supports both 'Linea*' and 'Liena*' (typo-tolerant) column prefixes from SAP SQLQueries.
+ */
+function transformNestedDocumentTemplate(rawData, bodyTemplate) {
+  const rows = (rawData && Array.isArray(rawData.value))
+    ? rawData.value
+    : (Array.isArray(rawData) ? rawData : (rawData ? [rawData] : []));
+
+  const rootEntries = Object.entries(bodyTemplate);
+  const arrayEntry = rootEntries.find(([, v]) => Array.isArray(v) && v.length > 0 && typeof v[0] === 'object' && v[0] !== null);
+  if (!arrayEntry) return null;
+
+  const [rootArrayKey, rootArrayVal] = arrayEntry;
+  const docTemplate = rootArrayVal[0];
+
+  if (rows.length === 0) {
+    return { [rootArrayKey]: [] };
+  }
+
+  // Detect nested line array key inside docTemplate (e.g. "lineas")
+  const nestedArrayEntry = Object.entries(docTemplate).find(([, v]) => Array.isArray(v) && v.length > 0 && typeof v[0] === 'object' && v[0] !== null);
+  const lineArrayKey = nestedArrayEntry ? nestedArrayEntry[0] : null;
+  const lineTemplate = nestedArrayEntry ? nestedArrayEntry[1][0] : null;
+
+  // Group flat rows by document identity (obj_type + doc_entry)
+  const grouped = new Map();
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const keys = Object.keys(row);
+    const docEntryKey = keys.find(k => k.toLowerCase() === 'doc_entry' || k.toLowerCase() === 'docentry');
+    const objTypeKey = keys.find(k => k.toLowerCase() === 'obj_type' || k.toLowerCase() === 'objtype');
+    const groupKey = docEntryKey !== undefined
+      ? `${objTypeKey ? row[objTypeKey] : ''}|${row[docEntryKey]}`
+      : 'single';
+    if (!grouped.has(groupKey)) {
+      grouped.set(groupKey, []);
+    }
+    grouped.get(groupKey).push(row);
+  }
+
+  const findRowValue = (row, fieldKey, isLine = false) => {
+    const lower = fieldKey.toLowerCase();
+    const rowKeys = Object.keys(row);
+    if (isLine) {
+      const candidates = [
+        `linea${lower}`,
+        `liena${lower}`,
+        `linea_${lower}`,
+        `liena_${lower}`,
+        lower
+      ];
+      for (const cand of candidates) {
+        const match = rowKeys.find(k => k.toLowerCase() === cand);
+        if (match !== undefined) return { found: true, value: row[match], prefixed: cand !== lower };
+      }
+      return { found: false, value: undefined, prefixed: false };
+    } else {
+      const match = rowKeys.find(k => k.toLowerCase() === lower);
+      if (match !== undefined) return { found: true, value: row[match] };
+      return { found: false, value: undefined };
+    }
+  };
+
+  const documentos = [];
+  for (const docRows of grouped.values()) {
+    const firstRow = docRows[0];
+    const docObj = {};
+
+    for (const [docKey, sampleVal] of Object.entries(docTemplate)) {
+      if (docKey === lineArrayKey) {
+        continue;
+      }
+      const { found, value } = findRowValue(firstRow, docKey, false);
+      docObj[docKey] = found ? coerceDocumentValue(value, sampleVal) : null;
+    }
+
+    if (lineArrayKey && lineTemplate) {
+      const lineas = [];
+      for (const row of docRows) {
+        const lineObj = {};
+        let hasAnyLineValue = false;
+
+        for (const [lineKey, lineSampleVal] of Object.entries(lineTemplate)) {
+          const { found, value } = findRowValue(row, lineKey, true);
+          const coerced = found ? coerceDocumentValue(value, lineSampleVal) : null;
+          lineObj[lineKey] = coerced;
+          if (coerced !== null && coerced !== undefined) {
+            hasAnyLineValue = true;
+          }
+        }
+
+        // Avoid emitting a ghost line from LEFT OUTER JOIN when key line identifiers are all null
+        const hasLineIdentityKeys = ('line_num' in lineObj) || ('item_code' in lineObj) || ('cuenta' in lineObj) || ('descripcion' in lineObj);
+        const isRealLine = hasLineIdentityKeys
+          ? (lineObj.line_num !== null || lineObj.item_code !== null || lineObj.cuenta !== null || lineObj.descripcion !== null)
+          : hasAnyLineValue;
+
+        if (isRealLine) {
+          lineas.push(lineObj);
+        }
+      }
+      docObj[lineArrayKey] = lineas;
+    }
+
+    documentos.push(docObj);
+  }
+
+  return { [rootArrayKey]: documentos };
+}
+
 /**
  * Intelligent transformer using BodyTemplate from PostgreSQL configuration
  * Ensures data types match the template (e.g., numeric Code, boolean, string)
+ * Also supports nested document + lines structures (e.g., { documentos: [ { ..., lineas: [...] } ] })
  */
 function transformByTemplate(rawData, bodyTemplate) {
   if (!rawData || !bodyTemplate || typeof bodyTemplate !== 'object') {
     return rawData;
+  }
+
+  // 0. Detect nested array-of-documents template (e.g., Tressia { documentos: [ { ..., lineas: [...] } ] })
+  const hasNestedDocArray = Object.values(bodyTemplate).some(
+    v => Array.isArray(v) && v.length > 0 && typeof v[0] === 'object' && v[0] !== null
+  );
+  if (hasNestedDocArray) {
+    const nestedResult = transformNestedDocumentTemplate(rawData, bodyTemplate);
+    if (nestedResult) {
+      return nestedResult;
+    }
   }
 
   // 1. Unwrap OData collection or SQLQueryResult { value: [ ... ] } or array [ ... ]
