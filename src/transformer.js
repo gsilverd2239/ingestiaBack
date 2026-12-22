@@ -370,25 +370,37 @@ function transformNestedDocumentTemplate(rawData, bodyTemplate) {
     grouped.get(groupKey).push(row);
   }
 
+  const normalizeKey = (k) => String(k || '').toLowerCase().replace(/_/g, '');
+
   const findRowValue = (row, fieldKey, isLine = false) => {
     const lower = fieldKey.toLowerCase();
+    const norm = normalizeKey(fieldKey);
     const rowKeys = Object.keys(row);
     if (isLine) {
-      const candidates = [
+      const exactCandidates = [
         `linea${lower}`,
         `liena${lower}`,
         `linea_${lower}`,
         `liena_${lower}`,
         lower
       ];
-      for (const cand of candidates) {
+      for (const cand of exactCandidates) {
         const match = rowKeys.find(k => k.toLowerCase() === cand);
         if (match !== undefined) return { found: true, value: row[match], prefixed: cand !== lower };
       }
+      // Underscore-insensitive fallback (e.g., Linealinenum -> line_num, Lineaitemcode -> item_code)
+      const normCandidates = [`linea${norm}`, `liena${norm}`, norm];
+      for (const cand of normCandidates) {
+        const match = rowKeys.find(k => normalizeKey(k) === cand);
+        if (match !== undefined) return { found: true, value: row[match], prefixed: cand !== norm };
+      }
       return { found: false, value: undefined, prefixed: false };
     } else {
-      const match = rowKeys.find(k => k.toLowerCase() === lower);
-      if (match !== undefined) return { found: true, value: row[match] };
+      const exactMatch = rowKeys.find(k => k.toLowerCase() === lower);
+      if (exactMatch !== undefined) return { found: true, value: row[exactMatch] };
+      // Underscore-insensitive fallback (e.g., docentry -> doc_entry, doctype -> doc_type, objtype -> obj_type)
+      const normMatch = rowKeys.find(k => normalizeKey(k) === norm);
+      if (normMatch !== undefined) return { found: true, value: row[normMatch] };
       return { found: false, value: undefined };
     }
   };
